@@ -179,11 +179,20 @@ $("saveSet").onclick=()=>{ store.set("rina.key",$("apiKey").value.trim()); store
 $("forgetKey").onclick=()=>{ store.del("rina.key"); $("apiKey").value=""; note("키를 지웠어."); };
 
 /* ---------- album ---------- */
-fetch("album/album.json",{cache:"no-cache"}).then(r=>r.ok?r.json():[]).then(list=>{
-  album = (Array.isArray(list)?list:[]).filter(x=>x && typeof x.file==="string").map(x=>({file:x.file, caption:String(x.caption||x.file)}));
-  render();
-}).catch(()=>{});
-function albumSrc(file){ return "album/"+encodeURIComponent(file); }
+let albumBase = "album/";
+async function loadAlbum(){
+  /* the album can sit in album/ or (when the folder was uploaded inside itself) album/album/ */
+  for(const base of ["album/","album/album/"]){
+    try{
+      const r = await fetch(base+"album.json",{cache:"no-cache"}); if(!r.ok) continue;
+      const list = await r.json();
+      const items = (Array.isArray(list)?list:[]).filter(x=>x && typeof x.file==="string").map(x=>({file:x.file, caption:String(x.caption||x.file)}));
+      if(items.length){ album = items; albumBase = base; render(); return; }
+    }catch(e){}
+  }
+}
+loadAlbum();
+function albumSrc(file){ return albumBase+encodeURIComponent(file); }
 
 /* ---------- avatar ---------- */
 function avatarEl(cls){
