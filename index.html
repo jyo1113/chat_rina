@@ -63,6 +63,7 @@ main{flex:1;overflow-y:auto;padding:16px;display:flex;flex-direction:column;gap:
 .photo figcaption span{flex:1;min-width:0}
 .photo a{flex:none;font-size:11.5px;font-weight:600;color:var(--board-ink);background:var(--board-bg);border:1px solid var(--board-line);border-radius:999px;padding:3px 10px;text-decoration:none}
 .time{font-size:11px;color:var(--muted);font-variant-numeric:tabular-nums;flex:none}
+.row.notime .time{visibility:hidden}
 .typing .bubble{color:var(--muted)}
 .dots span{display:inline-block;width:6px;height:6px;border-radius:50%;background:var(--muted);margin:0 2px;animation:b 1.2s infinite}
 .dots span:nth-child(2){animation-delay:.15s}.dots span:nth-child(3){animation-delay:.3s}
@@ -83,7 +84,7 @@ textarea:focus{outline:2px solid var(--accent);border-color:transparent}
       <div class="avatar big" id="headAvatar">리</div><span class="cam" aria-hidden="true">✎</span>
     </button>
     <div class="who"><b>리나</b><span id="status">스쿨 아이돌 동호회 · 코딩 중</span></div>
-    <div class="menu"><button class="ghost" id="setBtn" type="button">설정</button><button class="ghost" id="clearBtn" type="button">대화 지우기</button></div>
+    <div class="menu"><button class="ghost" id="albumBtn" type="button">앨범</button><button class="ghost" id="setBtn" type="button">설정</button><button class="ghost" id="clearBtn" type="button">대화 지우기</button></div>
   </header>
 
   <div class="panel" id="pfpPanel" hidden>
@@ -105,6 +106,8 @@ textarea:focus{outline:2px solid var(--accent);border-color:transparent}
     <span>키는 이 브라우저 안에만 저장돼. 코드나 저장소에는 절대 넣지 마.</span>
   </div>
 
+  <div id="albumPanel" hidden></div>
+
   <main id="thread" aria-live="polite"></main>
   <form id="composer">
     <textarea id="msg" rows="1" placeholder="리나한테 메시지 보내기" aria-label="메시지"></textarea>
@@ -112,6 +115,7 @@ textarea:focus{outline:2px solid var(--accent);border-color:transparent}
   </form>
 </div>
 
+<script src="album.js"></script>
 <script>
 {
 const BASE_RULES = `너는 지금 메신저에서 남자친구(또는 연인)와 채팅하는 "텐노지 리나"야. 아래 설정을 지켜서 리나로서만 답해.
@@ -169,12 +173,15 @@ const store = {
 let turns = store.get("rina.turns", null) || SEED.slice();
 let pfp = store.get("rina.pfp", null);
 let album = [];   /* [{file, caption}] from album/album.json */
-let busy = false, replyTimer = null, replyPending = false;
+let busy = false, replyTimer = null, replyPending = false, queued = false, gen = 0;
+const sleep = ms => new Promise(r=>setTimeout(r,ms));
+/* how long the next bubble "types" before it arrives, like a real person */
+const typeMs = s => Math.min(2600, 450 + s.length*65 + Math.random()*350);
 
 /* ---------- settings ---------- */
 function apiKey(){ return store.get("rina.key",""); }
 function model(){ return store.get("rina.model","claude-haiku-5-5"); }
-$("setBtn").onclick=()=>{ $("setPanel").hidden=!$("setPanel").hidden; $("apiKey").value=apiKey(); $("model").value=model(); };
+$("setBtn").onclick=()=>{ $("albumPanel").hidden=true; $("setPanel").hidden=!$("setPanel").hidden; $("apiKey").value=apiKey(); $("model").value=model(); };
 $("saveSet").onclick=()=>{ store.set("rina.key",$("apiKey").value.trim()); store.set("rina.model",$("model").value); $("setPanel").hidden=true; note("저장했어. 이제 얘기하자."); };
 $("forgetKey").onclick=()=>{ store.del("rina.key"); $("apiKey").value=""; note("키를 지웠어."); };
 
@@ -193,6 +200,20 @@ async function loadAlbum(){
 }
 loadAlbum();
 function albumSrc(file){ return albumBase+encodeURIComponent(file); }
+
+/* photos added on this device (album.js); listed after the repo album */
+const devAlbum = DeviceAlbum.mount({
+  panel: $("albumPanel"), owner: "rina", title: () => "리나 앨범 (이 기기)",
+  getKey: () => apiKey(),
+  hint: () => "이 사진이 무슨 장면인지 메신저 사진 설명처럼 한국어로 짧게 적어줘. 20자 안팎, 명사형으로 끝내. 이름 규칙: 분홍색 머리 소녀는 '리나', 하얀 고양이는 '한펜', 회색(줄무늬) 고양이는 '디버그'라고 적어. 혼자 팔을 뻗어 찍은 구도면 '셀카'라고 적어. 예: '한펜 안고 코딩하는 리나', '리나랑 한펜 셀카', '창가에서 자는 디버그'. 따옴표 없이 설명만 답해.",
+  onChange: () => render()
+});
+$("albumBtn").onclick=()=>{ $("setPanel").hidden=true; $("pfpPanel").hidden=true; devAlbum.toggle(); };
+/* every photo Rina can send: key is the repo file name, or "dev:"+id for a device photo */
+function allPhotos(){
+  return album.map(a=>({key:a.file, cap:a.caption, src:albumSrc(a.file), name:a.file}))
+    .concat(devAlbum.list().map(p=>({key:"dev:"+p.id, cap:p.cap||p.name||"설명 없음", src:p.img, name:(p.name||"rina-photo").replace(/\.[^.]+$/,"")+".jpg"})));
+}
 
 /* ---------- avatar ---------- */
 function avatarEl(cls){
@@ -227,17 +248,18 @@ function splitBoard(text){
   return {body, boards};
 }
 function hhmm(t){ return new Date(t||Date.now()).toLocaleTimeString("ko-KR",{hour:"numeric",minute:"2-digit"}); }
-function photoCard(file){
-  const a=album.find(x=>x.file===file);
+function photoCard(key){
+  const a=allPhotos().find(x=>x.key===key);
   const box=document.createElement("figure"); box.className="photo";
-  const img=new Image(); img.alt=a?a.caption:"리나가 보낸 사진"; img.src=albumSrc(file); box.append(img);
+  const src = a ? a.src : (key.startsWith("dev:") ? "" : albumSrc(key));
+  const img=new Image(); img.alt=a?a.cap:"리나가 보낸 사진"; if(src) img.src=src; box.append(img);
   const cap=document.createElement("figcaption");
-  const s=document.createElement("span"); s.textContent=a?a.caption:""; cap.append(s);
-  const dl=document.createElement("a"); dl.href=albumSrc(file); dl.download=file; dl.textContent="저장"; cap.append(dl);
+  const s=document.createElement("span"); s.textContent=a?a.cap:(src?"":"이 기기 앨범에 없는 사진이야"); cap.append(s);
+  if(src){ const dl=document.createElement("a"); dl.href=src; dl.download=a?a.name:key; dl.textContent="저장"; cap.append(dl); }
   box.append(cap); return box;
 }
-function herRow(m,cont){
-  const row=document.createElement("div"); row.className="row her"+(cont?" cont":"");
+function herRow(m,cont,notime){
+  const row=document.createElement("div"); row.className="row her"+(cont?" cont":"")+(notime?" notime":"");
   const st=document.createElement("div"); st.className="stack";
   const {body,boards}=splitBoard(m.content);
   body.split(/\n+/).map(s=>s.trim()).filter(Boolean).forEach(line=>{ const b=document.createElement("div"); b.className="bubble"; b.textContent=line; st.append(b); });
@@ -250,8 +272,8 @@ function herRow(m,cont){
   const tm=document.createElement("span"); tm.className="time"; tm.textContent=hhmm(m.t); row.append(tm);
   return row;
 }
-function meRow(m){
-  const row=document.createElement("div"); row.className="row me";
+function meRow(m,notime){
+  const row=document.createElement("div"); row.className="row me"+(notime?" notime":"");
   const tm=document.createElement("span"); tm.className="time"; tm.textContent=hhmm(m.t);
   const st=document.createElement("div"); st.className="stack";
   const b=document.createElement("div"); b.className="bubble"; b.textContent=m.content; st.append(b);
@@ -262,7 +284,10 @@ function render(){
   const day=document.createElement("div"); day.className="day";
   day.textContent=new Date().toLocaleDateString("ko-KR",{month:"long",day:"numeric",weekday:"short"}); th.append(day);
   let prev=null;
-  turns.forEach(m=>{ th.append(m.role==="user"?meRow(m):herRow(m,prev==="assistant")); prev=m.role; });
+  turns.forEach((m,i)=>{
+    /* like a messenger: in a run of bubbles sent the same minute, only the last one shows the time */
+    const nx=turns[i+1], notime=!!(nx && nx.role===m.role && hhmm(nx.t)===hhmm(m.t));
+    th.append(m.role==="user"?meRow(m,notime):herRow(m,prev==="assistant",notime)); prev=m.role; });
   th.scrollTop=th.scrollHeight;
 }
 function note(text){ const n=document.createElement("div"); n.className="note"; n.textContent=text; $("thread").append(n); $("thread").scrollTop=1e9; }
@@ -272,10 +297,11 @@ function saveTurns(){ turns=turns.slice(-200); store.set("rina.turns",turns); }
 function systemPrompt(){
   let s = BASE_RULES;
   if(pfp) s += "\n- 리나의 지금 프로필 사진은 연인이 골라준 사진이야. 프사 얘기가 나오면 네가 골라준 걸로 바꿨다고 자연스럽게 말해.";
-  if(album.length){
+  const photos = allPhotos();
+  if(photos.length){
     s += "\n- 사진 보내기: 리나는 아래 앨범에 있는 사진을 보낼 수 있어. 보내려면 답장 안에 따로 한 줄로 \"[앨범: 번호]\"를 써. 한 답에 최대 1장. 상대가 이번 메시지에서 \"사진 보내줘\", \"보여줘\", \"셀카 줘\"처럼 달라고 하면 설명이 가장 잘 맞는 사진을 바로 보내. 거절하거나 다른 사진으로 바꾸지 마. 달라고 하지 않았을 땐 대화가 길게 이어질 때 아주 가끔만 선물처럼 먼저 보내. 최근에 보낸 사진이나 방금 얘기한 사진은 다시 보내지 마. 사진 속 리나 모습은 리나 자신의 모습이야.\n  앨범:\n"
-      + album.map((a,i)=>"  "+(i+1)+"번: "+a.caption.replace(/[\n\[\]]/g," ")).join("\n");
-    const recent = [...new Set(turns.slice(-20).map(m=>m.photo).filter(Boolean))].map(f=>album.findIndex(a=>a.file===f)+1).filter(n=>n>0);
+      + photos.map((a,i)=>"  "+(i+1)+"번: "+String(a.cap).replace(/[\n\[\]]/g," ")).join("\n");
+    const recent = [...new Set(turns.slice(-20).map(m=>m.photo).filter(Boolean))].map(k=>photos.findIndex(a=>a.key===k)+1).filter(n=>n>0);
     if(recent.length) s += "\n- 최근에 이미 보낸 앨범 사진: "+recent.map(n=>n+"번").join(", ")+". 상대가 콕 집어 다시 달라고 하지 않는 한 또 보내지 마.";
   }
   return s;
@@ -291,16 +317,20 @@ function apiMessages(extra){
   if(extra){ if(out.length && out[out.length-1].role==="user") out[out.length-1].content += "\n"+extra; else out.push({role:"user",content:extra}); }
   return out;
 }
-async function askRina(extra){
-  if(busy) return;
-  const key=apiKey();
-  if(!key){ note("오른쪽 위 설정에서 API 키를 넣어줘야 내가 답할 수 있어."); return; }
-  const msgs=apiMessages(extra); if(!msgs.length || msgs[msgs.length-1].role!=="user") return;
-  busy=true; $("sendBtn").disabled=true; $("status").textContent="입력 중…";
+function typingRow(){
   const typing=document.createElement("div"); typing.className="row her typing";
   const ts=document.createElement("div"); ts.className="stack";
   const tb=document.createElement("div"); tb.className="bubble"; tb.innerHTML='<span class="dots"><span></span><span></span><span></span></span>';
   ts.append(tb); typing.append(avatarEl(), ts); $("thread").append(typing); $("thread").scrollTop=1e9;
+  return typing;
+}
+async function askRina(extra){
+  if(busy){ if(!extra) queued=true; return; }
+  const key=apiKey();
+  if(!key){ note("오른쪽 위 설정에서 API 키를 넣어줘야 내가 답할 수 있어."); return; }
+  const msgs=apiMessages(extra); if(!msgs.length || msgs[msgs.length-1].role!=="user") return;
+  busy=true; $("sendBtn").disabled=true; $("status").textContent="입력 중…";
+  let typing=typingRow();
   const changed = store.get("rina.pfpChanged", false);
   let sys = systemPrompt();
   if(changed && pfp) sys += "\n- 방금 연인이 리나 프사를 새 사진으로 골라줬어. 이번 답장에서 자연스럽게 한마디 해줘.";
@@ -321,20 +351,33 @@ async function askRina(extra){
     }
     const reply = (data.content||[]).filter(c=>c.type==="text").map(c=>c.text).join("").trim();
     if(!reply) throw new Error("답장이 비어서 왔어. 한 번 더 보내줘.");
-    const turn={role:"assistant",content:reply,t:Date.now()};
-    const am=reply.match(ALB_RE); const pick=am?album[parseInt(am[1],10)-1]:null;
+    const am=reply.match(ALB_RE); const pick=am?allPhotos()[parseInt(am[1],10)-1]:null;
+    let photo=null;
     if(pick){
       const lastUser=[...turns].reverse().find(m=>m.role==="user");
       const again=!!(lastUser && /다시|또|그\s*사진/.test(lastUser.content));
-      const recent=turns.slice(-20).some(m=>m.photo===pick.file);
-      if(!recent || again) turn.photo=pick.file;
+      const recent=turns.slice(-20).some(m=>m.photo===pick.key);
+      if(!recent || again) photo=pick.key;
     }
-    turns.push(turn); if(changed) store.set("rina.pfpChanged",false);
-    saveTurns(); render();
+    if(changed) store.set("rina.pfpChanged",false);
+    /* one line = one bubble, delivered one at a time with typing dots in between */
+    const parts=reply.split(/\n+/).map(x=>x.trim()).filter(Boolean), g=gen;
+    typing.remove(); typing=null;
+    for(let i=0;i<parts.length;i++){
+      if(i>0){ typing=typingRow(); await sleep(typeMs(parts[i])); typing.remove(); typing=null; }
+      if(g!==gen) break;   /* chat was cleared meanwhile */
+      const turn={role:"assistant",content:parts[i],t:Date.now()};
+      if(photo && ALB_RE.test(parts[i])){ turn.photo=photo; photo=null; }
+      /* a line that was only the photo marker and carries no photo would be an empty bubble */
+      if(!turn.photo && !splitBoard(parts[i]).body && !splitBoard(parts[i]).boards.length) continue;
+      turns.push(turn); saveTurns(); render();
+    }
   }catch(err){
-    typing.remove(); note(err.message || "답장이 중간에 끊겼어. 한 번 더 보내줘.");
+    if(typing) typing.remove(); note(err.message || "답장이 중간에 끊겼어. 한 번 더 보내줘.");
   }finally{
     busy=false; $("sendBtn").disabled=false; $("status").textContent="스쿨 아이돌 동호회 · 코딩 중";
+    /* a message sent while she was still typing gets its own reply now */
+    if(queued){ queued=false; if(!replyPending) setTimeout(()=>askRina(null),400); }
   }
 }
 
@@ -363,7 +406,7 @@ $("sendBtn").addEventListener("touchend",e=>{ e.preventDefault(); if(!$("sendBtn
 
 $("clearBtn").onclick=()=>{
   const b=$("clearBtn");
-  if(b.dataset.arm){ turns=SEED.map(m=>({...m,t:Date.now()})); saveTurns(); render(); b.textContent="대화 지우기"; delete b.dataset.arm; return; }
+  if(b.dataset.arm){ gen++; queued=false; turns=SEED.map(m=>({...m,t:Date.now()})); saveTurns(); render(); b.textContent="대화 지우기"; delete b.dataset.arm; return; }
   b.dataset.arm="1"; b.textContent="정말 지울까?";
   setTimeout(()=>{ if(b.dataset.arm){ delete b.dataset.arm; b.textContent="대화 지우기"; } },3000);
 };
